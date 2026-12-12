@@ -1,0 +1,25 @@
+# 推送到 main 后：先跑主机单元测试（ASan/UBSan），再用 devkitA64 + libounce 编译 NRO 并发布到 Release
+# 运行环境见 ci-templates（OpenWrt 上的 act_runner + 临时容器）
+name: build-and-release
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'LICENSE', 'docs/**']
+  workflow_dispatch:
+env:
+  KEEP_RELEASES: 5            # 只保留最近 5 个自动 Release
+jobs:
+  build:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ci-ns2
+    steps:
+      - name: Checkout
+        env: { GITEA_TOKEN: "${{ secrets.GITEA_TOKEN }}" }
+        run: ci-checkout .
+      - name: Unit tests (host)
+        run: make -C tests check -j4
+      - name: Build NRO
+        run: make -j4
+      - name: Publish release
+        env: { GITEA_TOKEN: "${{ secrets.GITEA_TOKEN }}" }
+        run: gitea-release nasgameshelf.nro
