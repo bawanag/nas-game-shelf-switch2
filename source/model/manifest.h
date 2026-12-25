@@ -37,8 +37,9 @@ int gs_manifest_set(gs_manifest *m, const char *path, uint64_t size, const char 
 const gs_mfile *gs_manifest_find(const gs_manifest *m, const char *path);
 void gs_manifest_remove(gs_manifest *m, const char *path);
 
-/* Files whose content defines the game: the NRO, romfs, modules.bin and mods. Saves and
- * logs change on every run and are only copied. */
+/* Files whose content defines the game: the NRO, romfs, modules.bin and mods
+ * (nx2-flow: everything in nx2-flow/games). Saves and logs
+ * change on every run and are only copied. */
 bool gs_manifest_is_content(const char *path);
 
 char *gs_manifest_to_json(const gs_manifest *m);

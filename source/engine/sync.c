@@ -13,6 +13,7 @@
 #include "../core/log.h"
 #include "../core/md5.h"
 #include "../core/strutil.h"
+#include "../model/flow.h"
 
 #define COPY_RETRIES      3
 #define RETRY_WAIT_MS     5000
@@ -59,11 +60,7 @@ static void report(gs_sync_ctx *ctx, bool force)
 
 static bool path_is_save(const char *path)
 {
-    char lower[GS_PATH_MAX];
-
-    gs_strlcpy(lower, path, sizeof(lower));
-    gs_str_lower(lower);
-    return strstr(lower, "/save/") != NULL;
+    return gs_path_is_save(path);
 }
 
 static bool path_is_nro(const char *path)
@@ -89,13 +86,19 @@ static int trash_remote(gs_sync_ctx *ctx, const char *path)
     return GS_EEXIST;
 }
 
-/* Keeps an old local save file in config/nasgameshelf/save_backup. */
+/* Keeps an old local save file in config/nasgameshelf/save_backup. The
+ * saves of an nx2-flow game keep their place under nx2-flow/<tid>/
+ * (save/, saves/<slot>/, ... hold files of the same name). */
 static int backup_local(gs_sync_ctx *ctx, const char *game, const char *path)
 {
-    char to[GS_PATH_MAX];
+    char to[GS_PATH_MAX], dir[GS_PATH_MAX];
+    const char *rel = gs_path_base(path);
     int rc;
 
-    snprintf(to, sizeof(to), "%s/%s/%s/%s", GS_LOCAL_SAVE_BACKUP, game, ctx->stamp, gs_path_base(path));
+    gs_flow_data_dir_of(dir, sizeof(dir), path);
+    if (dir[0])
+        rel = path + strlen(dir) + 1;
+    snprintf(to, sizeof(to), "%s/%s/%s/%s", GS_LOCAL_SAVE_BACKUP, game, ctx->stamp, rel);
     rc = gs_vfs_move(ctx->fs[GS_SIDE_LOCAL], path, to);
     if (rc == GS_EEXIST) {
         gs_vfs_remove(ctx->fs[GS_SIDE_LOCAL], to);
@@ -296,6 +299,7 @@ static void prune_parents(gs_vfs *fs, const char *path)
 
     gs_path_dir(dir, sizeof(dir), path);
     while (dir[0] && gs_strcasecmp(dir, GS_DIR_DATA) && gs_strcasecmp(dir, GS_DIR_NRO) &&
+           gs_strcasecmp(dir, GS_FLOW_GAMES) &&
            strchr(dir, '/') && gs_vfs_rmdir(fs, dir) == GS_OK) {
         char up[GS_PATH_MAX];
 
@@ -464,6 +468,8 @@ static int copy_game(gs_sync_ctx *ctx, gs_job *job, char *msg, size_t msg_size)
     if (!m)
         return GS_ENOMEM;
     gs_strlcpy(m->source, src == GS_SIDE_LOCAL ? "upload" : "download", sizeof(m->source));
+    if (gs_game_is_flow(g))
+        gs_strlcpy(m->title, s->label[0] ? s->label : g->title, sizeof(m->title));
     if (!s->manifest)
         sm = gs_manifest_new(g->name);
 
@@ -546,8 +552,28 @@ static int copy_game(gs_sync_ctx *ctx, gs_job *job, char *msg, size_t msg_size)
 struct keep_save {
     gs_vfs *fs;
     const char *dir;
+    bool flow;
     int rc;
 };
+
+/* The save folders in a data folder: save/, or for nx2-flow save/, saves/,
+ * lfs-save/ and lfs-saves/. */
+static bool is_save_dir(bool flow, const char *name)
+{
+    return flow ? gs_flow_is_save_dir(name) : !gs_strcasecmp(name, "save");
+}
+
+static bool has_save_dir(gs_vfs *fs, const char *dir, bool flow)
+{
+    static const char *const names[] = {"save", "saves", "lfs-save", "lfs-saves"};
+    char p[GS_PATH_MAX];
+    size_t i;
+
+    for (i = 0; i < (flow ? 4u : 1u); i++)
+        if (!gs_path_join(p, sizeof(p), dir, names[i]) && gs_vfs_exists(fs, p))
+            return true;
+    return false;
+}
 
 static int remove_but_save_cb(void *user, const gs_dirent *e)
 {
@@ -555,7 +581,7 @@ static int remove_but_save_cb(void *user, const gs_dirent *e)
     char p[GS_PATH_MAX];
     int rc;
 
-    if (!gs_strcasecmp(e->name, "save"))
+    if (is_save_dir(k->flow, e->name))
         return 0;
     snprintf(p, sizeof(p), "%s/%s", k->dir, e->name);
     rc = gs_vfs_rmtree(k->fs, p);
@@ -566,15 +592,12 @@ static int remove_but_save_cb(void *user, const gs_dirent *e)
 
 /* Empties a local data folder except its save/ folder (requirements 7.4:
  * "remote only" keeps the saves on the console as well). */
-static int remove_local_data(gs_sync_ctx *ctx, const char *dir)
+static int remove_local_data(gs_sync_ctx *ctx, const char *dir, bool flow)
 {
-    struct keep_save k = {ctx->fs[GS_SIDE_LOCAL], dir, GS_OK};
-    char p[GS_PATH_MAX];
+    struct keep_save k = {ctx->fs[GS_SIDE_LOCAL], dir, flow, GS_OK};
     int rc;
 
-    if (gs_path_join(p, sizeof(p), dir, "save"))
-        return GS_EINVAL;
-    if (!gs_vfs_exists(k.fs, p))
+    if (!has_save_dir(k.fs, dir, flow))
         return gs_vfs_rmtree(k.fs, dir);
     rc = gs_vfs_list(k.fs, dir, remove_but_save_cb, &k);
     if (rc == GS_OK)
@@ -662,6 +685,22 @@ static int upload_saves(gs_sync_ctx *ctx, gs_game *g, char *msg, size_t msg_size
     return rc;
 }
 
+/* The files and folders of an nx2-flow game in nx2-flow/games. */
+static int remove_flow_entries(gs_sync_ctx *ctx, const gs_side *s, int side)
+{
+    size_t i;
+    int rc = GS_OK;
+
+    for (i = 0; rc == GS_OK && i < s->nentries; i++) {
+        rc = side == GS_SIDE_REMOTE ? trash_remote(ctx, s->entries[i]) : gs_vfs_rmtree(ctx->fs[side], s->entries[i]);
+        if (rc == GS_ENOENT)
+            rc = GS_OK;
+        if (rc == GS_OK)
+            prune_parents(ctx->fs[side], s->entries[i]);
+    }
+    return rc;
+}
+
 static int delete_copy(gs_sync_ctx *ctx, gs_game *g, int side)
 {
     const gs_side *s = &g->side[side];
@@ -670,6 +709,19 @@ static int delete_copy(gs_sync_ctx *ctx, gs_game *g, int side)
 
     ctx->prog.phase = "delete";
     report(ctx, true);
+    if (gs_game_is_flow(g)) {
+        /* The game first so nx2-flow stops listing it. */
+        rc = remove_flow_entries(ctx, s, side);
+        /* The local nx2-flow/<tid>/ is nx2-flow's own (saves, game.cfg,
+         * logs) and stays; the remote one only has the synced saves. */
+        if (rc == GS_OK && s->dir[0] && side == GS_SIDE_REMOTE) {
+            gs_side_data_dir(g, s, p, sizeof(p));
+            rc = trash_remote(ctx, p);
+        }
+        if (rc == GS_OK)
+            rc = gs_manifest_delete(ctx->fs[side], k_manifest_dir[side], g->name);
+        return rc;
+    }
     /* NRO first so hbmenu stops listing the game. */
     if (s->nro[0]) {
         snprintf(p, sizeof(p), "%s/%s", GS_DIR_NRO, s->nro);
@@ -679,7 +731,7 @@ static int delete_copy(gs_sync_ctx *ctx, gs_game *g, int side)
      * one keeps its saves. */
     if (rc == GS_OK && s->dir[0]) {
         snprintf(p, sizeof(p), "%s/%s", GS_DIR_DATA, s->dir);
-        rc = side == GS_SIDE_REMOTE ? trash_remote(ctx, p) : remove_local_data(ctx, p);
+        rc = side == GS_SIDE_REMOTE ? trash_remote(ctx, p) : remove_local_data(ctx, p, false);
     }
     if (rc == GS_OK)
         rc = gs_manifest_delete(ctx->fs[side], k_manifest_dir[side], g->name);
@@ -691,6 +743,7 @@ static int delete_copy(gs_sync_ctx *ctx, gs_game *g, int side)
 struct names {
     char (*items)[GS_NAME_MAX];
     size_t count;
+    bool flow;
 };
 
 static int names_cb(void *user, const gs_dirent *e)
@@ -698,7 +751,7 @@ static int names_cb(void *user, const gs_dirent *e)
     struct names *n = user;
     char (*grown)[GS_NAME_MAX];
 
-    if (!gs_strcasecmp(e->name, "save"))
+    if (is_save_dir(n->flow, e->name))
         return 0;
     grown = realloc(n->items, (n->count + 1) * sizeof(*grown));
     if (!grown)
@@ -710,16 +763,14 @@ static int names_cb(void *user, const gs_dirent *e)
 
 /* Moves everything in a remote data folder except save/ to the trash. The
  * names are collected first: the folder is not changed while listing. */
-static int trash_remote_but_save(gs_sync_ctx *ctx, const char *dir)
+static int trash_remote_but_save(gs_sync_ctx *ctx, const char *dir, bool flow)
 {
-    struct names n = {NULL, 0};
+    struct names n = {NULL, 0, flow};
     char p[GS_PATH_MAX];
     size_t i;
     int rc;
 
-    if (gs_path_join(p, sizeof(p), dir, "save"))
-        return GS_EINVAL;
-    if (!gs_vfs_exists(ctx->fs[GS_SIDE_REMOTE], p))
+    if (!has_save_dir(ctx->fs[GS_SIDE_REMOTE], dir, flow))
         return trash_remote(ctx, dir);
     rc = gs_vfs_list(ctx->fs[GS_SIDE_REMOTE], dir, names_cb, &n);
     for (i = 0; rc == GS_OK && i < n.count; i++) {
@@ -730,13 +781,23 @@ static int trash_remote_but_save(gs_sync_ctx *ctx, const char *dir)
 }
 
 /* Game files of one side, NRO first; the saves stay. */
-static int remove_game_files(gs_sync_ctx *ctx, const gs_side *s, int side)
+static int remove_game_files(gs_sync_ctx *ctx, const gs_game *g, const gs_side *s, int side)
 {
     char p[GS_PATH_MAX];
     int rc = GS_OK;
 
     if (!ctx->fs[side])
         return GS_ENET;
+    if (gs_game_is_flow(g)) {
+        rc = remove_flow_entries(ctx, s, side);
+        if (rc == GS_OK && s->dir[0] && side == GS_SIDE_REMOTE) {
+            gs_side_data_dir(g, s, p, sizeof(p));
+            if (!gs_vfs_exists(ctx->fs[side], p))
+                return GS_OK;
+            rc = trash_remote_but_save(ctx, p, true);
+        }
+        return rc;
+    }
     if (s->nro[0]) {
         snprintf(p, sizeof(p), "%s/%s", GS_DIR_NRO, s->nro);
         rc = side == GS_SIDE_REMOTE ? trash_remote(ctx, p) : gs_vfs_rmtree(ctx->fs[side], p);
@@ -747,7 +808,7 @@ static int remove_game_files(gs_sync_ctx *ctx, const gs_side *s, int side)
         snprintf(p, sizeof(p), "%s/%s", GS_DIR_DATA, s->dir);
         if (!gs_vfs_exists(ctx->fs[side], p))
             return GS_OK;
-        rc = side == GS_SIDE_REMOTE ? trash_remote_but_save(ctx, p) : remove_local_data(ctx, p);
+        rc = side == GS_SIDE_REMOTE ? trash_remote_but_save(ctx, p, false) : remove_local_data(ctx, p, false);
     }
     return rc;
 }
@@ -803,7 +864,7 @@ static int finish_delete(gs_sync_ctx *ctx, const gs_game *g, char *msg, size_t m
     for (side = 0; rc == GS_OK && side < GS_SIDES; side++) {
         if (g->side[side].state == GS_STATE_ABSENT)
             continue;
-        rc = remove_game_files(ctx, &g->side[side], side);
+        rc = remove_game_files(ctx, g, &g->side[side], side);
         if (rc && msg)
             snprintf(msg, msg_size, "removing the %s game files: %s", side ? "NAS" : "console", gs_strerror(rc));
     }
@@ -905,7 +966,7 @@ static int run_job(gs_sync_ctx *ctx, gs_job *job, gs_game_result *res)
             if (!g->side[dst].dir[0] && g->side[job->copy_from].dir[0]) {
                 char p[GS_PATH_MAX];
 
-                snprintf(p, sizeof(p), "%s/%s", GS_DIR_DATA, g->side[job->copy_from].dir);
+                gs_side_data_dir(g, &g->side[job->copy_from], p, sizeof(p));
                 gs_vfs_rmtree(ctx->fs[dst], p);
             }
             return rc;
@@ -968,14 +1029,21 @@ int gs_sync_discard_broken(gs_sync_ctx *ctx, gs_game *g, int side)
         gs_format_stamp(ctx->stamp, sizeof(ctx->stamp), time(NULL));
     /* Saves are the one thing in a broken copy worth keeping. */
     if (side == GS_SIDE_LOCAL && s->dir[0]) {
-        char from[GS_PATH_MAX], to[GS_PATH_MAX];
+        static const char *const names[] = {"save", "saves", "lfs-save", "lfs-saves"};
+        bool flow = gs_game_is_flow(g);
+        char dir[GS_PATH_MAX], from[GS_PATH_MAX], to[GS_PATH_MAX];
+        size_t i;
 
-        snprintf(from, sizeof(from), "%s/%s/save", GS_DIR_DATA, s->dir);
-        snprintf(to, sizeof(to), "%s/%s/%s/save", GS_LOCAL_SAVE_BACKUP, g->name, ctx->stamp);
-        if (gs_vfs_exists(ctx->fs[side], from)) {
-            rc = gs_vfs_move(ctx->fs[side], from, to);
-            if (rc)
-                return rc;
+        gs_side_data_dir(g, s, dir, sizeof(dir));
+        for (i = 0; i < (flow ? 4u : 1u); i++) {
+            if (gs_path_join(from, sizeof(from), dir, names[i]))
+                return GS_EINVAL;
+            snprintf(to, sizeof(to), "%s/%s/%s/%s", GS_LOCAL_SAVE_BACKUP, g->name, ctx->stamp, names[i]);
+            if (gs_vfs_exists(ctx->fs[side], from)) {
+                rc = gs_vfs_move(ctx->fs[side], from, to);
+                if (rc)
+                    return rc;
+            }
         }
     }
     GS_LOGI("sync: discarding the %s %s copy of %s", gs_state_name(s->state),

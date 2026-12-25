@@ -12,6 +12,7 @@
 #include <stddef.h>
 
 #include "../app/worker.h"
+#include "../model/launch.h"
 
 /* config_path: where Save/Apply write the configuration. */
 void ui_init(gs_app *app, const gs_config *cfg, const char *config_path);
@@ -19,9 +20,9 @@ void ui_init(gs_app *app, const gs_config *cfg, const char *config_path);
 bool ui_frame(unsigned buttons);
 /* True while a sync runs (the caller keeps the console awake). */
 bool ui_syncing(void);
-/* After ui_frame returned false: true and the NRO path if the user chose
+/* After ui_frame returned false: true and what to start if the user chose
  * "Play this game" (main starts it once everything is released). */
-bool ui_launch_path(char *out, size_t size);
+bool ui_launch_cmd(gs_launch_cmd *out);
 void ui_quit(void);
 
 #endif /* GS_UI_H */

@@ -9,12 +9,14 @@
 #include <strings.h>
 
 #include "../core/strutil.h"
+#include "../model/flow.h"
 
 void gs_plan_dst_path(char *out, size_t size, const gs_side *src, const gs_side *dst,
                       const char *name, const char *src_path)
 {
     /* Paths look like "switch/nx2-relink/<nro>" or "nx2-relink/<dir>/...".
-     * Keep the destination's existing spelling, else the source's. */
+     * Keep the destination's existing spelling, else the source's. The
+     * files of an nx2-flow game ("nx2-flow/...") keep their paths. */
     size_t nlen = strlen(GS_DIR_NRO) + 1, dlen = strlen(GS_DIR_DATA) + 1;
 
     (void)name;
@@ -64,14 +66,9 @@ static uint64_t saves_bytes(const gs_side *s)
     uint64_t n = 0;
     size_t i;
 
-    for (i = 0; i < s->nfiles; i++) {
-        char lower[GS_PATH_MAX];
-
-        gs_strlcpy(lower, s->files[i].path, sizeof(lower));
-        gs_str_lower(lower);
-        if (strstr(lower, "/save/"))
+    for (i = 0; i < s->nfiles; i++)
+        if (gs_path_is_save(s->files[i].path))
             n += s->files[i].size;
-    }
     return n;
 }
 

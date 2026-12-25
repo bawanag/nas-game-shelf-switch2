@@ -11,7 +11,7 @@
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Switch%202%20homebrew-e60012.svg)
 ![Language](https://img.shields.io/badge/language-C11-555.svg)
-![Protocol](https://img.shields.io/badge/remote-SMB%202%2F3-orange.svg)
+![Protocol](https://img.shields.io/badge/remote-SMB%202%2F3%20%7C%20FTP-orange.svg)
 ![Status](https://img.shields.io/badge/status-0.1.0%20preview-yellow.svg)
 
 English | [简体中文](README.zh-CN.md)
@@ -36,7 +36,7 @@ English | [简体中文](README.zh-CN.md)
 ## What is it?
 
 NAS Game Shelf for Switch 2 is a homebrew app (`.nro`) for the Nintendo Switch 2 that runs in a homebrew loader. It manages games converted
-with nx2-relink, and you decide where each game lives:
+with nx2-relink and nx2-flow games (`nx2-flow/games/` plus their saves), and you decide where each game lives:
 
 | Plan | Meaning |
 |---|---|
@@ -54,7 +54,7 @@ with nx2-relink, and you decide where each game lives:
 - **Saves are treated as the most valuable data.** They are always read back and compared by MD5, never deleted without a verified
   copy, and backed up before they are overwritten.
 - **Play from the shelf.** Open a game and choose **Play this game**: the shelf closes and the game starts, no need to find it in
-  the homebrew menu.
+  the homebrew menu. nx2-flow games start through nx2-flow's game loader and come back to the shelf when closed.
 - **Sync a game to the console only when you want to play it.** You can unpack games on the NAS first, so you no longer have to keep
   copying files back and forth to free up space.
 
@@ -74,16 +74,16 @@ flowchart LR
         W["Worker thread<br/>owns all I/O"]
         ENG["Sync engine<br/>plan → copy → verify → commit"]
         VFS["VFS layer<br/>list · stat · read · write · rename · df"]
-        SD[("SD card<br/>switch/nx2-relink/*.nro<br/>nx2-relink/&lt;name&gt;/")]
+        SD[("SD card<br/>switch/nx2-relink/*.nro<br/>nx2-relink/&lt;name&gt;/<br/>nx2-flow/games/<br/>nx2-flow/&lt;tid&gt;/save*/")]
         UI -- "commands" --> W
         W -- "state snapshots (mutex)" --> UI
         W --> ENG --> VFS
         VFS -- "POSIX" --> SD
     end
     subgraph NAS["NAS share"]
-        RT[("&lt;remote root&gt;<br/>switch/nx2-relink/*.nro<br/>nx2-relink/&lt;name&gt;/<br/>.gameshelf/ · .trash/")]
+        RT[("&lt;remote root&gt;<br/>switch/nx2-relink/*.nro<br/>nx2-relink/&lt;name&gt;/<br/>nx2-flow/games/<br/>nx2-flow/&lt;tid&gt;/save*/<br/>.gameshelf/ · .trash/")]
     end
-    VFS -- "SMB 2/3 (libsmb2)<br/>FTP (planned)" --> RT
+    VFS -- "SMB 2/3 (libsmb2)<br/>FTP (passive mode)" --> RT
 ```
 
 The remote root uses the same layout as the SD card, so you can also copy a game to the NAS by hand. The app picks it up and builds
@@ -96,8 +96,8 @@ its manifest the first time it syncs.
 | Item | Notes |
 |---|---|
 | Console | Nintendo Switch 2 with a homebrew loader that runs `.nro` files (developed with kaiHEN + ounce-hbloader / hbmenu) |
-| Games | Games converted with nx2-relink (`switch/nx2-relink/<name>.nro` + `nx2-relink/<name>/`) |
-| NAS | Any SMB 2.1 / 3.x server with NTLMv2 login, such as Synology, QNAP, TrueNAS, Samba or Windows. SMB1 is not supported |
+| Games | Games converted with nx2-relink (`switch/nx2-relink/<name>.nro` + `nx2-relink/<name>/`), and nx2-flow games (`nx2-flow/games/` entries plus their save folders `nx2-flow/<title id>/save*/`, `lfs-save*/`; nothing else of nx2-flow is synced) |
+| NAS | Any SMB 2.1 / 3.x server with NTLMv2 login, such as Synology, QNAP, TrueNAS, Samba or Windows (SMB1 is not supported), or any FTP server with passive mode (`ftp://host[:port]/folder`; plain text, no FTPS) |
 | Network | Console and NAS on the same LAN. The app does not need or use internet access |
 | SD card | FAT32 or exFAT |
 
@@ -112,12 +112,14 @@ its manifest the first time it syncs.
 
    | Field | Example |
    |---|---|
-   | Remote link type | `SMB` |
-   | Remote url | `\\192.168.1.10\share\game_shelf` or `smb://192.168.1.10/share/game_shelf` |
-   | Username / Password | the dedicated NAS account |
+   | Remote link type | `SMB` or `FTP` (press **A** or left/right to switch) |
+   | Remote url | SMB: `\\192.168.1.10\share\game_shelf` or `smb://192.168.1.10/share/game_shelf`; FTP: `ftp://192.168.1.10:21/game_shelf` (port 21 if left out) |
+   | Username / Password | the dedicated NAS account. For FTP, an empty username logs in as `anonymous` |
    | Strict verify | Off by default. When on, every file is read back after writing, which takes about twice as long |
 
    Press **Test connection**, then **Apply**. The `switch/nx2-relink/` and `nx2-relink/` folders are created on the NAS if missing.
+   > FTP sends the password and the data in plain text (no FTPS), so use it only on the isolated LAN. The free space of the FTP
+   > server is shown only when it supports the `AVBL` command; otherwise it is shown as unknown.
 
 5. **Playing a game from the shelf.** Press **A** on a game, then **A** on **Play this game** and confirm. The shelf exits and
    the homebrew loader starts the game's `.nro` (`envSetNextLoad`, the way hbmenu itself starts programs). When the game is
@@ -128,6 +130,23 @@ its manifest the first time it syncs.
      (the dialog says how many).
    - Tip: to keep the shelf at the top of hbmenu, star it there (or create an empty `sdmc:/switch/.nasgameshelf.nro.star`);
      starred programs come first.
+   - **nx2-flow games** show **Play this game (nx2-flow game loader)**. The shelf hands the game to
+     `sdmc:/switch/nx2-flow/nx2-game.nro` with `menu=<the shelf>` (and `room=` from the game's `game.cfg`, if set), so the game
+     runs directly from `nx2-flow/games/` — never through LayeredFS (a `start=layered` in `menu.cfg` is ignored), nothing is
+     unpacked — and the shelf comes back when the game is closed. The option is greyed out with the reason when
+     `nx2-flow/.layered` exists, the loader is missing, the local copy is incomplete, a sync is running or an FTP client is writing.
+
+### nx2-flow games
+
+- **What is synced:** each entry of `nx2-flow/games/` (`.nup`, split `.nup.00`…, `.nsp`, `.xci` or an unpacked game folder) and,
+  in `nx2-flow/<title id>/`, only the save folders `save/`, `saves/`, `lfs-save/` and `lfs-saves/`. They go to the same paths
+  under the remote root. `game.cfg`, logs, mods and caches stay local and are never uploaded.
+- The local `nx2-flow/<title id>/` folder is never deleted by the shelf, even with **Save only at remote**; on the NAS, a removed
+  game's folders go to `.trash` as usual.
+- The manifests of nx2-flow games are kept in `manifests/flow/` (local) and `.gameshelf/manifests/flow/` (NAS).
+- Limits: nothing of nx2-flow is synced while `nx2-flow/.layered` exists (LayeredFS mode); only the default `games` folder is
+  supported (a custom `games=` in `menu.cfg` is not); the title id of an `.xci` comes only from its file name or an existing
+  manifest; starting `.nsp`/`.xci` through the loader is experimental — `.nup` and unpacked folders are the tested cases.
 
 The app keeps its own files in `sdmc:/config/nasgameshelf/`:
 
@@ -174,7 +193,8 @@ docker run --rm -v "$PWD":/work -w /work <your-devkita64-libounce-image> make -j
 The engine, models and VFS do not depend on the console, so they build and run on Linux with AddressSanitizer and UBSan:
 
 ```sh
-make -C tests check        # unit tests: config, URL parsing, manifests, plans, sync, cancel, recovery, damaged saves
+make -C tests check        # unit tests: config, URL parsing, manifests, plans, sync, cancel, recovery, damaged saves,
+                           # nx2-flow scan/sync/launch, and the FTP client against a local test ftpd
 make -C tests smbcheck     # builds the SMB integration checkers: smbcheck, smbls, workercheck
 ```
 
@@ -200,11 +220,14 @@ mkdir -p /tmp/gs_wc && build/host/workercheck /tmp/gs_wc   # optional: GS_BAD_HO
 - [x] Space check before a sync: local deletes first, then downloads, then uploads; the sync does not start when the peak need
   plus a 2 GB reserve does not fit, and every job checks the free space again before it writes
 - [x] Play a game from the shelf ("Play this game" in the game dialog; needs hbmenu started over a game)
-- [ ] FTP backend (the interface exists; `vfs_ftp.c` is a stub for now)
+- [x] FTP backend (passive EPSV/PASV, MLSD/MLST with LIST/SIZE/MDTM fallback, resume with REST/APPE)
+- [x] nx2-flow games: `nx2-flow/games/` and the save folders of `nx2-flow/<title id>/` synced to the same paths on the remote;
+  not synced while `nx2-flow/.layered` exists (LayeredFS mode); "Play this game" starts them
+  through nx2-flow's game loader (`/switch/nx2-flow/nx2-game.nro`, never LayeredFS, nothing unpacked) and comes back to the shelf
 - [ ] Skip the save backup when the downloaded save is identical to the local one
 - [ ] Optional `.trash` retention policy
 - [ ] Touch screen support and a localized UI
-- [ ] Support nx2-flow games, and sync more kinds of games such as emulator games
+- [ ] Sync more kinds of games, such as emulator games
 
 ## License
 

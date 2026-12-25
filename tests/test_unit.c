@@ -137,6 +137,7 @@ void test_space_plan(void);
 void test_space_runtime(void);
 void test_compat(void);
 void test_ftpd(void);
+void test_flow(void);
 
 static void test_launch(void)
 {
@@ -167,8 +168,68 @@ static void test_launch(void)
     in.nro = "Alpha.nro";
     unsetenv("GS_LAUNCH");
     CHECK(!gs_launch_allowed(&in, why, sizeof(why)) && strstr(why, "console"));
-    CHECK(gs_launch_set("sdmc:/switch/nx2-relink/Alpha.nro") == GS_OK);
-    CHECK(gs_launch_set("") == GS_EINVAL);
+    {
+        gs_launch_cmd cmd, empty;
+
+        memset(&empty, 0, sizeof(empty));
+        CHECK(gs_launch_nro_cmd(&cmd, "Alpha.nro") == GS_OK);
+        CHECK(!strcmp(cmd.path, "sdmc:/switch/nx2-relink/Alpha.nro"));
+        CHECK(!strcmp(cmd.argv, "\"sdmc:/switch/nx2-relink/Alpha.nro\""));
+        CHECK(gs_launch_set(&cmd) == GS_OK);
+        CHECK(gs_launch_nro_cmd(&cmd, "") == GS_EINVAL);
+        CHECK(gs_launch_set(&empty) == GS_EINVAL);
+    }
+}
+
+static void test_launch_flow(void)
+{
+    gs_launch_flow_input in = {GS_STATE_COMPLETE, "nx2-flow/games/A b.nup", "", true, false, false};
+    gs_launch_cmd cmd;
+    char why[160], room[8];
+
+    CHECK(gs_launch_flow_cmd(&cmd, "nx2-flow/games/A b.nup", "sdmc:/switch/nasgameshelf.nro", "") == GS_OK);
+    CHECK_STR(cmd.path, "sdmc:/switch/nx2-flow/nx2-game.nro");
+    CHECK_STR(cmd.argv, "\"sdmc:/switch/nx2-flow/nx2-game.nro\" \"sdmc:/nx2-flow/games/A b.nup\" "
+                        "\"menu=sdmc:/switch/nasgameshelf.nro\"");
+    CHECK(gs_launch_flow_cmd(&cmd, "nx2-flow/games/A", "sdmc:/s.nro", "512") == GS_OK);
+    CHECK(strstr(cmd.argv, "\"menu=sdmc:/s.nro\" \"room=512\"") != NULL);
+    CHECK(gs_launch_flow_cmd(&cmd, "nx2-flow/games/A\".nup", "sdmc:/s.nro", "") == GS_EINVAL);
+    CHECK(gs_launch_flow_cmd(&cmd, "", "sdmc:/s.nro", "") == GS_EINVAL);
+    CHECK(!cmd.path[0]);
+
+    gs_launch_cfg_room("modset=x\nroom=768\n", room, sizeof(room));
+    CHECK_STR(room, "768");
+    gs_launch_cfg_room(" room = 256 \r\nmemory=4096", room, sizeof(room));
+    CHECK_STR(room, "256");
+    gs_launch_cfg_room("room=\nrooms=5\nroom=12x\n", room, sizeof(room));
+    CHECK_STR(room, "");
+    gs_launch_cfg_room("", room, sizeof(room));
+    CHECK_STR(room, "");
+
+    CHECK_STR(gs_launch_self(), GS_LAUNCH_SELF_DEFAULT);
+    gs_launch_set_self("not a path");
+    CHECK_STR(gs_launch_self(), GS_LAUNCH_SELF_DEFAULT);
+    gs_launch_set_self("sdmc:/switch/shelf/nasgameshelf.nro");
+    CHECK_STR(gs_launch_self(), "sdmc:/switch/shelf/nasgameshelf.nro");
+    gs_launch_set_self(GS_LAUNCH_SELF_DEFAULT);
+
+    setenv("GS_LAUNCH", "1", 1);
+    CHECK(gs_launch_flow_allowed(&in, why, sizeof(why)));
+    in.loader = false;
+    CHECK(!gs_launch_flow_allowed(&in, why, sizeof(why)) && strstr(why, "nx2-game.nro"));
+    in.loader = true;
+    in.blocked = "nx2-flow is in LayeredFS mode";
+    CHECK(!gs_launch_flow_allowed(&in, why, sizeof(why)) && strstr(why, "LayeredFS"));
+    in.blocked = NULL;
+    in.target = "";
+    CHECK(!gs_launch_flow_allowed(&in, why, sizeof(why)) && strstr(why, "file"));
+    in.target = "x.nup";
+    in.local = GS_STATE_RESIDUAL;
+    CHECK(!gs_launch_flow_allowed(&in, why, sizeof(why)) && strstr(why, "complete"));
+    in.local = GS_STATE_COMPLETE;
+    in.syncing = true;
+    CHECK(!gs_launch_flow_allowed(&in, why, sizeof(why)) && strstr(why, "sync"));
+    unsetenv("GS_LAUNCH");
 }
 
 static void test_config(void)
@@ -398,6 +459,7 @@ int main(void)
     test_url();
     test_obfuscate();
     test_launch();
+    test_launch_flow();
     test_config();
     test_posix_vfs();
     test_nro();
@@ -410,6 +472,7 @@ int main(void)
     test_space_runtime();
     test_compat();
     test_ftpd();
+    test_flow();
     {
         char cmd[300];
 

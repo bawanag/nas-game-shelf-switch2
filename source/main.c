@@ -102,12 +102,14 @@ int main(int argc, char **argv)
     static gs_app app; /* large: keep it off the stack */
     static gs_config cfg;
     char root[GS_PATH_MAX], log_path[GS_PATH_MAX], prev_path[GS_PATH_MAX], cfg_path[GS_PATH_MAX];
-    char launch[GS_LAUNCH_PATH_MAX] = "";
+    static gs_launch_cmd launch;
     int rc;
 
 #ifdef __SWITCH__
-    (void)argc;
-    (void)argv;
+    /* argv[0] is where the loader found us: what a game started through
+     * nx2-flow's game loader comes back to. */
+    if (argc > 0 && argv && argv[0])
+        gs_launch_set_self(argv[0]);
     gs_strlcpy(root, SD_ROOT, sizeof(root));
 #else
     gs_strlcpy(root, argc > 1 ? argv[1] : "./sdcard", sizeof(root));
@@ -118,6 +120,7 @@ int main(int argc, char **argv)
     snprintf(cfg_path, sizeof(cfg_path), "%s/%s/config.json", root, GS_LOCAL_HOME);
     gs_log_open(log_path, prev_path);
     GS_LOGI("%s %s start", GS_APP_NAME, GS_APP_VERSION);
+    GS_LOGI("launch: games of nx2-flow come back to %s", gs_launch_self());
 
     rc = gs_config_load(&cfg, cfg_path);
     if (rc == GS_ENOENT) {
@@ -158,7 +161,7 @@ int main(int argc, char **argv)
         keep_awake(ui_syncing());
     }
 
-    ui_launch_path(launch, sizeof(launch));
+    ui_launch_cmd(&launch);
     GS_LOGI("exit: stopping the worker");
     keep_awake(false);
     gs_app_stop(&app); /* joins the thread; a running sync is cancelled and rolled back */
@@ -166,8 +169,8 @@ int main(int argc, char **argv)
     gfx_quit();
     exit_services();
     /* Everything is released: the loader starts the game after we return. */
-    if (launch[0] && gs_launch_set(launch))
-        GS_LOGE("launch: could not name %s for the loader", launch);
+    if (launch.path[0] && gs_launch_set(&launch))
+        GS_LOGE("launch: could not name %s for the loader", launch.path);
     GS_LOGI("exit");
     gs_log_close();
     return 0;

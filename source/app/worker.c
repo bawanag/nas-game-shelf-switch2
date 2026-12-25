@@ -15,6 +15,7 @@
 #include "../core/log.h"
 #include "../core/strutil.h"
 #include "../engine/journal.h"
+#include "../model/flow.h"
 #include "../model/nro.h"
 #include "../vfs/vfs.h"
 
@@ -175,6 +176,7 @@ static int remote_connect(gs_app *app)
     /* Same layout as the SD card; create what is missing (requirements 6.1). */
     gs_vfs_mkdirs(fs, GS_DIR_NRO);
     gs_vfs_mkdirs(fs, GS_DIR_DATA);
+    gs_vfs_mkdirs(fs, GS_FLOW_GAMES);
     gs_vfs_mkdirs(fs, GS_REMOTE_MANIFESTS);
     app->backoff = 0;
     GS_LOGI("remote: online, %s", fs->info);
@@ -421,17 +423,141 @@ static void load_need(gs_app *app, const char *name, const char *title, const ch
     pthread_mutex_unlock(&app->lock);
 }
 
+/* ---- nx2-flow games: title from the scan, icon from the game itself ---- */
+
+typedef struct flow_copy {
+    char (*paths)[GS_PATH_MAX];
+    uint64_t *sizes;
+    size_t n;
+} flow_copy;
+
+/* The entries of one side with their sizes (0 for folders). */
+static void flow_copy_side(const gs_side *s, flow_copy *c)
+{
+    size_t i, k;
+
+    memset(c, 0, sizeof(*c));
+    if (!s->nentries)
+        return;
+    c->paths = malloc(s->nentries * sizeof(*c->paths));
+    c->sizes = calloc(s->nentries, sizeof(*c->sizes));
+    if (!c->paths || !c->sizes) {
+        free(c->paths);
+        free(c->sizes);
+        memset(c, 0, sizeof(*c));
+        return;
+    }
+    for (i = 0; i < s->nentries; i++) {
+        gs_strlcpy(c->paths[i], s->entries[i], GS_PATH_MAX);
+        for (k = 0; k < s->nfiles; k++)
+            if (!gs_strcasecmp(s->files[k].path, s->entries[i])) {
+                c->sizes[i] = s->files[k].size;
+                break;
+            }
+    }
+    c->n = s->nentries;
+}
+
+static void flow_copy_free(flow_copy *c)
+{
+    free(c->paths);
+    free(c->sizes);
+    memset(c, 0, sizeof(*c));
+}
+
+/* icon.jpg of an unpacked game folder, else the icon in a NUP file. */
+static int flow_icon_read(gs_vfs *fs, const flow_copy *c, gs_nro_info *info)
+{
+    gs_flow_part_file *parts;
+    gs_flow_part first;
+    size_t i, n = 0;
+    int rc = GS_ENOENT;
+
+    for (i = 0; i < c->n && !info->icon; i++) {
+        char p[GS_PATH_MAX];
+        uint8_t *data;
+        size_t size;
+
+        if (c->sizes[i] || gs_path_join(p, sizeof(p), c->paths[i], "icon.jpg"))
+            continue;
+        rc = gs_vfs_read_all(fs, p, 1024 * 1024, &data, &size);
+        if (rc == GS_OK) {
+            info->icon = data;
+            info->icon_size = size;
+            return GS_OK;
+        }
+        if (rc != GS_ENOENT && rc != GS_EINVAL && rc != GS_EIO)
+            return rc;
+    }
+    /* A NUP file: whole, or its parts in order. */
+    parts = calloc(c->n ? c->n : 1, sizeof(*parts));
+    if (!parts)
+        return GS_ENOMEM;
+    memset(&first, 0, sizeof(first));
+    for (i = 0; i < c->n; i++) {
+        const char *base = gs_path_base(c->paths[i]);
+        gs_flow_part pt;
+
+        if (!c->sizes[i])
+            continue;
+        if (gs_flow_part_name(base, &pt)) {
+            if (pt.type != GS_FLOW_FILE_NUP || (n && (pt.kind != first.kind || gs_strcasecmp(pt.stem, first.stem))))
+                continue;
+            if (!n)
+                first = pt;
+            gs_strlcpy(parts[n].path, c->paths[i], sizeof(parts[n].path));
+            parts[n].size = (uint64_t)pt.index; /* sorted below, then the size */
+            n++;
+        } else if (gs_flow_file_type(base) == GS_FLOW_FILE_NUP && !n) {
+            gs_strlcpy(parts[0].path, c->paths[i], sizeof(parts[0].path));
+            parts[0].size = c->sizes[i];
+            n = 1;
+            first.kind = GS_FLOW_PART_NONE;
+            break;
+        }
+    }
+    if (n && first.kind != GS_FLOW_PART_NONE) {
+        size_t a, b;
+
+        for (a = 1; a < n; a++)
+            for (b = a; b > 0 && parts[b - 1].size > parts[b].size; b--) {
+                gs_flow_part_file t = parts[b];
+
+                parts[b] = parts[b - 1];
+                parts[b - 1] = t;
+            }
+        for (a = 0; a < n; a++)
+            for (b = 0; b < c->n; b++)
+                if (!strcmp(parts[a].path, c->paths[b]))
+                    parts[a].size = c->sizes[b];
+    }
+    if (n) {
+        uint64_t tid;
+        char title[GS_NAME_MAX];
+
+        rc = gs_flow_nup_read(fs, parts, n, &tid, title, sizeof(title), &info->icon, &info->icon_size);
+        if (rc == GS_OK && !info->icon)
+            rc = GS_ENOENT;
+    }
+    free(parts);
+    return rc;
+}
+
 /* Loads title and icon of one game that has none yet. Returns false when
  * there is nothing left to do. */
 static bool load_one_icon(gs_app *app)
 {
     char name[GS_NAME_MAX] = "", path[GS_PATH_MAX];
     char ldir[GS_NAME_MAX], rdir[GS_NAME_MAX];
+    char label[GS_NAME_MAX] = "";
     int side = -1;
     gs_nro_info info;
-    bool more;
+    flow_copy fc[GS_SIDES];
+    bool more, flow = false;
     size_t i;
     int rc;
+
+    memset(fc, 0, sizeof(fc));
 
     pthread_mutex_lock(&app->lock);
     for (i = 0; i < app->list.count; i++) {
@@ -440,6 +566,21 @@ static bool load_one_icon(gs_app *app)
         if (g->info_loaded)
             continue;
         g->info_loaded = true; /* tried; failures fall back to the name */
+        if (gs_game_is_flow(g)) {
+            flow = true;
+            gs_strlcpy(name, g->name, sizeof(name));
+            gs_strlcpy(label, g->side[GS_SIDE_LOCAL].label[0] ? g->side[GS_SIDE_LOCAL].label
+                                                               : g->side[GS_SIDE_REMOTE].label,
+                       sizeof(label));
+            if (label[0]) {
+                gs_strlcpy(g->title, label, sizeof(g->title));
+                app->list_gen++;
+            }
+            flow_copy_side(&g->side[GS_SIDE_LOCAL], &fc[GS_SIDE_LOCAL]);
+            if (app->remote)
+                flow_copy_side(&g->side[GS_SIDE_REMOTE], &fc[GS_SIDE_REMOTE]);
+            break;
+        }
         if (g->side[GS_SIDE_LOCAL].nro[0])
             side = GS_SIDE_LOCAL;
         else if (g->side[GS_SIDE_REMOTE].nro[0] && app->remote)
@@ -454,11 +595,48 @@ static bool load_one_icon(gs_app *app)
     }
     more = i < app->list.count;
     pthread_mutex_unlock(&app->lock);
-    if (side < 0)
-        return more;
-
     memset(&info, 0, sizeof(info));
-    if (side == GS_SIDE_LOCAL) {
+    if (flow) {
+        /* Local first; the remote one through the icon cache. */
+        rc = fc[GS_SIDE_LOCAL].n ? flow_icon_read(app->local, &fc[GS_SIDE_LOCAL], &info) : GS_ENOENT;
+        if (rc && fc[GS_SIDE_REMOTE].n) {
+            uint64_t total = 0;
+
+            for (i = 0; i < fc[GS_SIDE_REMOTE].n; i++)
+                total += fc[GS_SIDE_REMOTE].sizes[i];
+            if (icon_cache_load(app, name, total, 0, &info) && info.icon) {
+                rc = GS_OK;
+            } else {
+                gs_nro_info_free(&info);
+                memset(&info, 0, sizeof(info));
+                rc = flow_icon_read(app->remote, &fc[GS_SIDE_REMOTE], &info);
+                if (rc == GS_OK) {
+                    gs_strlcpy(info.title, label, sizeof(info.title));
+                    icon_cache_store(app, name, total, 0, &info);
+                }
+                if (rc && remote_fatal(rc)) {
+                    flow_copy_free(&fc[GS_SIDE_LOCAL]);
+                    flow_copy_free(&fc[GS_SIDE_REMOTE]);
+                    go_offline(app, rc, NULL);
+                    return true;
+                }
+            }
+        }
+        flow_copy_free(&fc[GS_SIDE_LOCAL]);
+        flow_copy_free(&fc[GS_SIDE_REMOTE]);
+        if (rc) {
+            gs_nro_info_free(&info);
+            return true;
+        }
+        gs_strlcpy(info.title, label, sizeof(info.title));
+        ldir[0] = rdir[0] = '\0';
+    } else if (side < 0) {
+        return more;
+    }
+
+    if (flow) {
+        /* the icon is in info */
+    } else if (side == GS_SIDE_LOCAL) {
         rc = gs_nro_read(app->local, path, &info);
     } else {
         gs_dirent st;
@@ -484,7 +662,7 @@ static bool load_one_icon(gs_app *app)
     {
         gs_game *g = gs_game_list_find(&app->list, name);
 
-        if (g) {
+        if (g && info.title[0]) {
             gs_strlcpy(g->title, info.title, sizeof(g->title));
             gs_strlcpy(g->version, info.version, sizeof(g->version));
             app->list_gen++;
@@ -510,7 +688,8 @@ static bool load_one_icon(gs_app *app)
         }
     }
     pthread_mutex_unlock(&app->lock);
-    load_need(app, name, info.title, ldir, rdir);
+    if (!flow)
+        load_need(app, name, info.title, ldir, rdir);
     gs_nro_info_free(&info);
     return true;
 }
@@ -824,7 +1003,9 @@ static void do_discard(gs_app *app)
         rc = gs_scan_side(&one, side, ctx.fs[side],
                           side == GS_SIDE_LOCAL ? GS_LOCAL_MANIFESTS : GS_REMOTE_MANIFESTS);
         g = rc == GS_OK ? gs_game_list_find(&one, name) : NULL;
-        if (g && (g->side[side].state == GS_STATE_DAMAGED || g->side[side].state == GS_STATE_RESIDUAL))
+        if (g && gs_game_blocked_reason(g))
+            rc = GS_EBUSY; /* nx2-flow's LayeredFS: the scan is not the real state */
+        else if (g && (g->side[side].state == GS_STATE_DAMAGED || g->side[side].state == GS_STATE_RESIDUAL))
             rc = gs_sync_discard_broken(&ctx, g, side);
         gs_game_list_free(&one);
     }
@@ -900,6 +1081,7 @@ static void *worker_main(void *arg)
     set_busy(app, "Scanning SD card...");
     gs_vfs_mkdirs(app->local, GS_DIR_NRO);
     gs_vfs_mkdirs(app->local, GS_DIR_DATA);
+    gs_vfs_mkdirs(app->local, GS_FLOW_GAMES);
     gs_vfs_mkdirs(app->local, GS_LOCAL_MANIFESTS);
     if (app->cfg.configured) {
         set_busy(app, "Connecting to remote...");
@@ -1124,7 +1306,7 @@ void gs_app_discard(gs_app *app, const char *name)
 /* "/switch/nx2-relink/x.nro" and the like: a game or app folder. */
 static bool ftp_game_path(const char *path)
 {
-    static const char *const dirs[] = {"/" GS_DIR_NRO, "/" GS_DIR_DATA, "/" GS_LOCAL_HOME};
+    static const char *const dirs[] = {"/" GS_DIR_NRO, "/" GS_DIR_DATA, "/" GS_FLOW_ROOT, "/" GS_LOCAL_HOME};
     size_t i;
 
     for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {

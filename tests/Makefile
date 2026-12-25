@@ -37,7 +37,7 @@ $(BUILD)/%.o: $(TOP)/%.c
 $(BUILD)/libsmb2.a: $(SMB2_OBJ)
 	ar rcs $@ $^
 
-$(BUILD)/test_unit: $(BUILD)/tests/test_unit.o $(BUILD)/tests/fakegame.o $(BUILD)/tests/test_sync.o $(BUILD)/tests/test_ftpd.o $(BUILD)/tests/test_compat.o $(CORE_OBJ) $(BUILD)/libsmb2.a
+$(BUILD)/test_unit: $(BUILD)/tests/test_unit.o $(BUILD)/tests/fakegame.o $(BUILD)/tests/test_sync.o $(BUILD)/tests/test_ftpd.o $(BUILD)/tests/test_compat.o $(BUILD)/tests/test_flow.o $(CORE_OBJ) $(BUILD)/libsmb2.a
 	$(CC) $(LDFLAGS) $^ -o $@ -lpthread
 
 $(BUILD)/smbcheck: $(BUILD)/tools/smbcheck.o $(CORE_OBJ) $(BUILD)/libsmb2.a

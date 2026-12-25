@@ -41,7 +41,15 @@ typedef struct gs_ufile {
 typedef struct gs_side {
     gs_state state;
     char nro[GS_NAME_MAX];   /* actual file name in switch/nx2-relink, "" if none */
-    char dir[GS_NAME_MAX];   /* actual folder name in nx2-relink, "" if none */
+    char dir[GS_NAME_MAX];   /* actual folder name in nx2-relink (nx2-flow: the title id folder in
+                              * nx2-flow), "" if none */
+    /* nx2-flow games: the files and folders of nx2-flow/games that are the
+     * game (relative to the root), its title or file name, and whether a
+     * game of nx2-flow is out of its place (LayeredFS) on this side. */
+    char (*entries)[GS_PATH_MAX];
+    size_t nentries;
+    char label[GS_NAME_MAX];
+    bool blocked;
     gs_ufile *files;         /* every file of the game, NRO included */
     size_t nfiles;
     size_t ntmp;             /* leftover .gshelf.tmp files */
@@ -68,6 +76,7 @@ typedef struct gs_game {
 typedef struct gs_game_list {
     gs_game *items;
     size_t count, cap;
+    bool flow_blocked; /* nx2-flow/.layered on the console: no nx2-flow game is synced */
 } gs_game_list;
 
 void gs_game_list_free(gs_game_list *l);
@@ -104,6 +113,17 @@ bool gs_game_is_deleted(const gs_game *g);
 bool gs_game_plan_allowed(const gs_game *g, gs_plan p, bool remote_online);
 
 void gs_side_clear(gs_side *s);
+/* An nx2-flow game (its name is "flow/..."). */
+bool gs_game_is_flow(const gs_game *g);
+/* The folder with the game's data on a side, relative to the root:
+ * "nx2-relink/<dir>" or "nx2-flow/<tid>"; "" if it has none. */
+void gs_side_data_dir(const gs_game *g, const gs_side *s, char *out, size_t size);
+/* Why no plan can be chosen for g now, NULL if it can. */
+const char *gs_game_blocked_reason(const gs_game *g);
+/* What nx2-flow's game loader is given for this side's copy, relative to
+ * the root: a NUP file (the first part when split), an unpacked game folder,
+ * else an NSP or XCI file (first part). GS_ENOENT if there is none. */
+int gs_flow_launch_target(const gs_side *s, char *out, size_t size);
 const char *gs_state_name(gs_state s);
 
 #endif /* GS_GAME_H */

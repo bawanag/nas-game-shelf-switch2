@@ -11,6 +11,7 @@
 
 #include "../../third_party/cjson/cJSON.h"
 #include "../core/strutil.h"
+#include "flow.h"
 
 #define MANIFEST_MAX_SIZE (4 * 1024 * 1024)
 
@@ -91,6 +92,8 @@ bool gs_manifest_is_content(const char *path)
 
     if (gs_strlcpy(lower, path, sizeof(lower)))
         return true;
+    if (gs_flow_is_path(path))
+        return gs_flow_path_is_content(path);
     gs_str_lower(lower);
     if (gs_has_suffix_ci(base, GS_NRO_EXT) && !strncmp(lower, GS_DIR_NRO "/", strlen(GS_DIR_NRO) + 1))
         return true;

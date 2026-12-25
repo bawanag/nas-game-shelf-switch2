@@ -676,7 +676,7 @@ void test_space_plan(void)
     static gs_ufile mv[] = {{"switch/nx2-relink/MV.nro", 2 * GS_GIB},
                             {"nx2-relink/MV/save/slot0.bin", 100 * 1024 * 1024}};
     gs_game g[4];
-    gs_game_list l = {g, 4, 4};
+    gs_game_list l = {g, 4, 4, false};
     gs_plan_set ps;
     gs_space_report r;
     uint64_t free_b[2] = {4 * GS_GIB, 100 * GS_GIB};

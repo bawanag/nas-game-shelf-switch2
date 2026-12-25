@@ -7,9 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../core/log.h"
 #include "../core/strutil.h"
+#include "../model/flow.h"
 #include "../model/launch.h"
 #include "gfx.h"
 #include "input.h"
@@ -44,6 +46,10 @@ typedef struct view_item {
     gs_plan plan, current, shown;
     bool conflict;
     char nro[GS_NAME_MAX]; /* local file in switch/nx2-relink */
+    bool flow;             /* an nx2-flow game (nx2-flow/games) */
+    char flow_target[GS_PATH_MAX]; /* what nx2-flow's game loader is given, "" if none */
+    char flow_dir[GS_NAME_MAX];    /* local nx2-flow/<tid> folder name, "" if none */
+    char blocked[200];     /* why it cannot be synced now, "" if it can */
     int group; /* sort order: 0 both sides, 1 console, 2 NAS, 3 leftovers */
     gs_need need;
     gs_compat compat;   /* against the host game */
@@ -132,7 +138,8 @@ static struct {
 
     /* Game dialog. */
     int gsel;
-    char launch_path[GS_LAUNCH_PATH_MAX]; /* set: start it after exiting */
+    gs_launch_cmd launch; /* path set: start it after exiting */
+    bool flow_loader;     /* nx2-flow's game loader is on the card */
 
     /* Settings. */
     gs_config edit;
@@ -273,10 +280,14 @@ static void snapshot(void)
         u.notice_until = gs_now_ms() + NOTICE_MS;
     }
     if (a->list_gen != u.gen || !u.items) {
+        char lp[GS_PATH_MAX];
         view_item *n = a->list.count ? calloc(a->list.count, sizeof(*n)) : NULL;
         deleted_item *d = a->list.count ? calloc(a->list.count, sizeof(*d)) : NULL;
         size_t nn = 0, nd = 0;
 
+        /* Looked for again on every rescan only. */
+        snprintf(lp, sizeof(lp), "%s/%s", a->local_root, GS_LAUNCH_FLOW_LOADER);
+        u.flow_loader = !access(lp, F_OK);
         if ((n && d) || !a->list.count) {
             for (i = 0; i < a->list.count; i++) {
                 const gs_game *g = &a->list.items[i];
@@ -301,12 +312,23 @@ static void snapshot(void)
                     }
                     if (!e->title[0])
                         gs_strlcpy(e->title, g->title, sizeof(e->title));
+                    for (s = 0; s < GS_SIDES && !e->title[0]; s++)
+                        gs_strlcpy(e->title, g->side[s].label, sizeof(e->title));
                     continue;
                 }
                 v = &n[nn++];
 
                 gs_strlcpy(v->name, g->name, sizeof(v->name));
                 gs_strlcpy(v->title, g->title, sizeof(v->title));
+                for (s = 0; s < GS_SIDES && !v->title[0]; s++)
+                    gs_strlcpy(v->title, g->side[s].label, sizeof(v->title));
+                v->flow = gs_game_is_flow(g);
+                if (v->flow) {
+                    gs_flow_launch_target(&g->side[GS_SIDE_LOCAL], v->flow_target, sizeof(v->flow_target));
+                    gs_strlcpy(v->flow_dir, g->side[GS_SIDE_LOCAL].dir, sizeof(v->flow_dir));
+                }
+                gs_strlcpy(v->blocked, gs_game_blocked_reason(g) ? gs_game_blocked_reason(g) : "",
+                           sizeof(v->blocked));
                 gs_strlcpy(v->version, g->version, sizeof(v->version));
                 for (s = 0; s < GS_SIDES; s++) {
                     v->st[s] = g->side[s].state;
@@ -778,7 +800,24 @@ static int game_options(const view_item *v, option *o)
               {"Save only at remote (saves stay here too)", GS_PLAN_REMOTE}};
     int i, n = 0;
 
-    if (lc) {
+    /* nx2-flow games start through nx2-flow's game loader. */
+    if (lc && v->flow) {
+        option *p = &o[n++];
+        gs_launch_flow_input in;
+
+        memset(p, 0, sizeof(*p));
+        memset(&in, 0, sizeof(in));
+        p->label = "Play this game (nx2-flow game loader)";
+        p->plan = GS_PLAN_NONE;
+        p->launch = true;
+        in.local = v->st[GS_SIDE_LOCAL];
+        in.target = v->flow_target;
+        in.blocked = v->blocked;
+        in.loader = u.flow_loader;
+        in.syncing = u.sphase != GS_SYNC_IDLE;
+        in.ftp_writing = u.ftp.writing;
+        p->enabled = gs_launch_flow_allowed(&in, p->why, sizeof(p->why));
+    } else if (lc) {
         option *p = &o[n++];
         gs_launch_input in;
 
@@ -845,6 +884,12 @@ static int game_options(const view_item *v, option *o)
             }
         }
     }
+    if (v->blocked[0])
+        for (i = 0; i < n; i++)
+            if (o[i].enabled) {
+                o[i].enabled = false;
+                gs_strlcpy(o[i].why, "nx2-flow is in LayeredFS mode: open nx2-flow once", sizeof(o[i].why));
+            }
     return n;
 }
 
@@ -914,7 +959,9 @@ static void draw_game(void)
     gfx_dot(x + 190, y + 148, 7, COL_REMOTE);
     gfx_text("Remote:", FS_BODY, x + 205, y + 136, COL_DIM, ALIGN_LEFT, 0);
     gfx_text(line, FS_BODY, x + 290, y + 136, COL_TEXT, ALIGN_LEFT, w - 320);
-    if (v->conflict)
+    if (v->blocked[0])
+        gfx_text(v->blocked, FS_SMALL, x + 30, y + 178, COL_WARN, ALIGN_LEFT, w - 60);
+    else if (v->conflict)
         gfx_text("The two copies differ. \"Both\" makes the remote match the local copy (local wins).", FS_SMALL,
                  x + 30, y + 178, COL_WARN, ALIGN_LEFT, w - 60);
     if (u.host.known) {
@@ -929,7 +976,7 @@ static void draw_game(void)
         } else {
             snprintf(line, sizeof(line), "Needs unknown: not in the host table and no nx2-relink log yet");
         }
-        gfx_text(line, FS_SMALL, x + 30, y + (v->conflict ? 160 : 178), c, ALIGN_LEFT, w - 60);
+        gfx_text(line, FS_SMALL, x + 30, y + (v->conflict || v->blocked[0] ? 160 : 178), c, ALIGN_LEFT, w - 60);
     }
 
     step = n > 4 ? 56 : 70;
@@ -973,8 +1020,29 @@ static void open_launch(const view_item *v)
 {
     char warn[300] = "", pend[200] = "";
 
-    if (gs_launch_path(u.launch_path, sizeof(u.launch_path), v->nro)) {
-        u.launch_path[0] = '\0';
+    if (v->flow) {
+        char room[8] = "";
+
+        if (v->flow_dir[0]) {
+            /* The loader must be told game.cfg's "room" before it reads files. */
+            char p[GS_PATH_MAX], text[4096];
+            FILE *f;
+            size_t len;
+
+            len = (size_t)snprintf(p, sizeof(p), "%s/%s/%s/game.cfg", u.app->local_root, GS_FLOW_ROOT, v->flow_dir);
+            f = len < sizeof(p) ? fopen(p, "rb") : NULL;
+            if (f) {
+                len = fread(text, 1, sizeof(text) - 1, f);
+                text[len] = '\0';
+                fclose(f);
+                gs_launch_cfg_room(text, room, sizeof(room));
+            }
+        }
+        if (gs_launch_flow_cmd(&u.launch, v->flow_target, gs_launch_self(), room)) {
+            GS_LOGW("ui: cannot start %s through the game loader", v->flow_target);
+            return;
+        }
+    } else if (gs_launch_nro_cmd(&u.launch, v->nro)) {
         return;
     }
     if (u.pending)
@@ -983,9 +1051,9 @@ static void open_launch(const view_item *v)
     if (u.host.known && (v->compat == GS_COMPAT_BAD || v->compat == GS_COMPAT_WARN))
         snprintf(warn, sizeof(warn), "\n! Host %s: %s", u.host.name, v->compat_why);
     mb_open(MB_LAUNCH, "Play this game?", COL_TEXT, "Cancel", "Play",
-            "  %s\n\nThe shelf closes and the game starts. When the game is closed, the homebrew menu "
+            "  %s\n\nThe shelf closes and the game starts. When the game is closed, %s "
             "comes back.%s%s",
-            display_name(v), pend, warn);
+            display_name(v), v->flow ? "the shelf" : "the homebrew menu", pend, warn);
     u.mb.sel = u.pending ? 0 : 1; /* Cancel when something would be lost */
 }
 
@@ -1132,7 +1200,7 @@ static void settings_start(set_op op)
     if (gs_remote_parse_url(&u.edit.remote)) {
         gs_remote_error_message(GS_EINVAL, &u.edit.remote, NULL, msg, sizeof(msg));
         mb_open(MB_INFO, "Connection check failed", COL_ERROR, NULL, NULL, "%s\n\nExamples: \\\\192.168.1.10\\share\\"
-                "game_shelf  or  smb://192.168.1.10/share/game_shelf", msg);
+                "game_shelf,  smb://192.168.1.10/share/game_shelf  or  ftp://192.168.1.10:21/game_shelf", msg);
         return;
     }
     u.op = op;
@@ -1242,7 +1310,7 @@ static void input_settings(unsigned b)
         u.edited = true;
         break;
     case FLD_URL:
-        osk_open("Remote url  (\\\\host\\share\\folder  or  smb://host/share/folder)", u.edit.remote.url,
+        osk_open("Remote url  (\\\\host\\share\\folder, smb://host/share/folder or ftp://host[:port]/folder)", u.edit.remote.url,
                  sizeof(u.edit.remote.url) - 1, false);
         u.osk_active = true;
         u.osk_field = FLD_URL;
@@ -1727,11 +1795,11 @@ static void mb_done(int choice)
         }
         break;
     case MB_LAUNCH:
-        if (choice == 1 && u.launch_path[0]) {
-            GS_LOGI("ui: play %s (%zu unsynced change(s) dropped)", u.launch_path, u.pending);
+        if (choice == 1 && u.launch.path[0]) {
+            GS_LOGI("ui: play %s %s (%zu unsynced change(s) dropped)", u.launch.path, u.launch.argv, u.pending);
             s_quit = true;
         } else {
-            u.launch_path[0] = '\0';
+            memset(&u.launch, 0, sizeof(u.launch));
         }
         break;
     case MB_FTP_STOP:
@@ -1839,11 +1907,11 @@ bool ui_frame(unsigned b)
     return !s_quit;
 }
 
-bool ui_launch_path(char *out, size_t size)
+bool ui_launch_cmd(gs_launch_cmd *out)
 {
-    if (!s_quit || !u.launch_path[0])
+    if (!s_quit || !u.launch.path[0])
         return false;
-    gs_strlcpy(out, u.launch_path, size);
+    *out = u.launch;
     return true;
 }
 
