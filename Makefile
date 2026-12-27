@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := NAS Game Shelf for Switch 2
 APP_AUTHOR  := NAS Game Shelf for Switch 2 contributors
-APP_VERSION := 0.1.0
+APP_VERSION := 1.0.1
 TARGET      := nasgameshelf
 BUILD       := build/ns2
 ICON        := $(firstword $(wildcard $(CURDIR)/icon.jpg) $(LIBNX)/default_icon.jpg)

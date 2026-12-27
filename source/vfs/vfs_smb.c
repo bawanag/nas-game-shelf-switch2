@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include <stdint.h>
@@ -26,18 +27,49 @@
 #define SMB_TIMEOUT_S 30
 #define SMB_IO_MAX    (1024 * 1024)
 
+#define SMB_DISCONNECT_TIMEOUT_S 2
+
 typedef struct smb_fs {
     gs_vfs base;
     struct smb2_context *ctx;
     gs_remote_config cfg;
     uint32_t max_read, max_write;
+    unsigned gen; /* bumped whenever ctx goes: older handles are dead */
 } smb_fs;
 
 typedef struct smb_file {
     gs_file base;
     struct smb2fh *fh;
     uint64_t pos;
+    unsigned gen;
 } smb_file;
+
+static void smb_drop(smb_fs *fs);
+
+/* libsmb2 keeps the NT status of the last failed request that set one,
+ * and not every request sets it (stat, rename, mkdir, ... do not): clear it
+ * before each call so an old "not found" is not taken for a new error. */
+static void begin(smb_fs *fs)
+{
+    smb2_set_error(fs->ctx, "");
+}
+
+/* NT statuses after which the connection cannot be trusted any more. */
+static bool nt_is_transport(uint32_t nt)
+{
+    switch (nt) {
+    case SMB2_STATUS_IO_TIMEOUT:
+    case SMB2_STATUS_CANCELLED:
+    case SMB2_STATUS_CONNECTION_DISCONNECTED:
+    case SMB2_STATUS_CONNECTION_RESET:
+    case SMB2_STATUS_CONNECTION_INVALID:
+    case SMB2_STATUS_CONNECTION_ABORTED:
+    case SMB2_STATUS_NETWORK_NAME_DELETED:
+    case SMB2_STATUS_INVALID_NETWORK_RESPONSE:
+    case SMB2_STATUS_USER_SESSION_DELETED: return true;
+    default: return false;
+    }
+}
 
 /* Maps a negative errno from libsmb2, refined by the NT status. */
 static int map_err(smb_fs *fs, int rc)
@@ -58,27 +90,51 @@ static int map_err(smb_fs *fs, int rc)
     case SMB2_STATUS_ACCESS_DENIED:
     case SMB2_STATUS_NETWORK_ACCESS_DENIED: return GS_EACCES;
     case SMB2_STATUS_DISK_FULL: return GS_ENOSPC;
+    case SMB2_STATUS_SHARING_VIOLATION:
+    case SMB2_STATUS_FILE_LOCK_CONFLICT:
+    case SMB2_STATUS_LOCK_NOT_GRANTED: return GS_EINUSE;
     default: break;
     }
+    if (nt_is_transport(nt))
+        return GS_ENET;
     switch (-rc) {
     case ENOENT:
     case ENOTDIR: return GS_ENOENT;
     case EEXIST:
     case ENOTEMPTY: return GS_EEXIST;
     case EACCES: return GS_EACCES;
-    /* libsmb2 returns -1 for timeouts and dropped connections. */
-    case EPERM: return nt ? GS_EACCES : GS_ENET;
+    /* A dropped connection comes with an NT status (see wait_for_reply). */
+    case EPERM: return GS_EACCES;
     case ENOSPC: return GS_ENOSPC;
     case ENOMEM: return GS_ENOMEM;
+    case ETXTBSY:
+    case EDEADLK: return GS_EINUSE;
     case ECONNREFUSED:
     case EHOSTUNREACH:
     case ENETUNREACH: return GS_EHOST;
     case ETIMEDOUT:
     case ECONNRESET:
+    case ENETRESET:
+    case ENETDOWN:
     case EPIPE:
     case ENOTCONN: return GS_ENET;
     default: return GS_EIO;
     }
+}
+
+/* map_err for a failed call on a connected context. A dropped or timed out
+ * connection is let go at once: libsmb2 still has the request queued, and
+ * a late answer would be written into a buffer the caller already reused.
+ * Every later call then fails with GS_ENET until the owner reconnects. */
+static int fail(smb_fs *fs, int rc)
+{
+    int err = map_err(fs, rc);
+
+    if (err == GS_ENET) {
+        GS_LOGW("smb: connection lost: %s", smb2_get_error(fs->ctx));
+        smb_drop(fs);
+    }
+    return err;
 }
 
 /* Path on the share: "<root>/<path>" without a leading "/". */
@@ -102,7 +158,8 @@ static int smb_connect(smb_fs *fs, char *detail, size_t detail_size)
     if (rc < 0) {
         /* Without an NT status the server never answered: libsmb2 then
          * reports -1 or a socket errno. */
-        int err = smb2_get_nterror(fs->ctx) ? map_err(fs, rc) : GS_EHOST;
+        uint32_t nt = (uint32_t)smb2_get_nterror(fs->ctx);
+        int err = nt && !nt_is_transport(nt) ? map_err(fs, rc) : GS_EHOST;
 
         char msg[200];
         size_t n;
@@ -132,13 +189,25 @@ static int smb_connect(smb_fs *fs, char *detail, size_t detail_size)
     return GS_OK;
 }
 
+/* Lets a dead connection go without talking to the server. */
+static void smb_drop(smb_fs *fs)
+{
+    if (!fs->ctx)
+        return;
+    smb2_destroy_context(fs->ctx);
+    fs->ctx = NULL;
+    fs->gen++;
+}
+
 static void smb_disconnect(smb_fs *fs)
 {
     if (!fs->ctx)
         return;
+    /* Not the full timeout when the network is gone. */
+    smb2_set_timeout(fs->ctx, SMB_DISCONNECT_TIMEOUT_S);
+    begin(fs);
     smb2_disconnect_share(fs->ctx);
-    smb2_destroy_context(fs->ctx);
-    fs->ctx = NULL;
+    smb_drop(fs);
 }
 
 static int s_stat(gs_vfs *v, const char *path, gs_dirent *out)
@@ -152,9 +221,10 @@ static int s_stat(gs_vfs *v, const char *path, gs_dirent *out)
         return GS_ENET;
     if (share_path(fs, path, full, sizeof(full)))
         return GS_EINVAL;
+    begin(fs);
     rc = smb2_stat(fs->ctx, full, &st);
     if (rc < 0)
-        return map_err(fs, rc);
+        return fail(fs, rc);
     memset(out, 0, sizeof(*out));
     gs_strlcpy(out->name, gs_path_base(path), sizeof(out->name));
     out->is_dir = st.smb2_type == SMB2_TYPE_DIRECTORY;
@@ -175,9 +245,10 @@ static int s_list(gs_vfs *v, const char *dir, gs_list_cb cb, void *user)
         return GS_ENET;
     if (share_path(fs, dir, full, sizeof(full)))
         return GS_EINVAL;
+    begin(fs);
     d = smb2_opendir(fs->ctx, full);
     if (!d)
-        return map_err(fs, -ENOENT);
+        return fail(fs, -ENOENT);
     while ((de = smb2_readdir(fs->ctx, d)) != NULL) {
         gs_dirent e;
 
@@ -208,9 +279,10 @@ static int s_open(gs_vfs *v, const char *path, int flags, uint64_t offset, gs_fi
         return GS_ENET;
     if (share_path(fs, path, full, sizeof(full)))
         return GS_EINVAL;
+    begin(fs);
     fh = smb2_open(fs->ctx, full, flags);
     if (!fh)
-        return map_err(fs, -EIO);
+        return fail(fs, -EIO);
     f = calloc(1, sizeof(*f));
     if (!f) {
         smb2_close(fs->ctx, fh);
@@ -219,6 +291,7 @@ static int s_open(gs_vfs *v, const char *path, int flags, uint64_t offset, gs_fi
     f->base.fs = v;
     f->fh = fh;
     f->pos = offset;
+    f->gen = fs->gen;
     *out = &f->base;
     return GS_OK;
 }
@@ -240,11 +313,12 @@ static int64_t s_read(gs_file *gf, void *buf, size_t size)
     uint32_t count = (uint32_t)GS_MIN(size, (size_t)fs->max_read);
     int rc;
 
-    if (!fs->ctx)
+    if (!fs->ctx || f->gen != fs->gen)
         return GS_ENET;
+    begin(fs);
     rc = smb2_pread(fs->ctx, f->fh, buf, count, f->pos);
     if (rc < 0)
-        return map_err(fs, rc);
+        return fail(fs, rc);
     f->pos += (uint64_t)rc;
     return rc;
 }
@@ -259,11 +333,12 @@ static int s_write(gs_file *gf, const void *buf, size_t size)
         uint32_t count = (uint32_t)GS_MIN(size, (size_t)fs->max_write);
         int rc;
 
-        if (!fs->ctx)
+        if (!fs->ctx || f->gen != fs->gen)
             return GS_ENET;
+        begin(fs);
         rc = smb2_pwrite(fs->ctx, f->fh, p, count, f->pos);
         if (rc < 0)
-            return map_err(fs, rc);
+            return fail(fs, rc);
         if (rc == 0)
             return GS_EIO;
         f->pos += (uint64_t)rc;
@@ -279,12 +354,17 @@ static int s_close(gs_file *gf)
     smb_fs *fs = (smb_fs *)gf->fs;
     int rc = GS_OK;
 
-    /* After a reconnect the handle belongs to a dead context. */
-    if (fs->ctx && f->fh) {
-        int r = smb2_close(fs->ctx, f->fh);
+    /* After a reconnect the handle belonged to the old context, which
+     * freed it: the server closed it with the session. */
+    if (fs->ctx && f->fh && f->gen == fs->gen) {
+        int r;
 
+        begin(fs);
+        r = smb2_close(fs->ctx, f->fh);
         if (r < 0)
-            rc = map_err(fs, r);
+            rc = fail(fs, r);
+    } else if (f->fh) {
+        rc = GS_ENET;
     }
     free(f);
     return rc;
@@ -301,10 +381,16 @@ static int s_rename(gs_vfs *v, const char *from, const char *to)
         return GS_ENET;
     if (share_path(fs, from, a, sizeof(a)) || share_path(fs, to, b, sizeof(b)))
         return GS_EINVAL;
-    if (smb2_stat(fs->ctx, b, &st) == 0)
+    begin(fs);
+    rc = smb2_stat(fs->ctx, b, &st);
+    if (rc == 0)
         return GS_EEXIST;
+    rc = map_err(fs, rc);
+    if (rc != GS_ENOENT)
+        return rc == GS_ENET ? fail(fs, -ENETRESET) : rc;
+    begin(fs);
     rc = smb2_rename(fs->ctx, a, b);
-    return rc < 0 ? map_err(fs, rc) : GS_OK;
+    return rc < 0 ? fail(fs, rc) : GS_OK;
 }
 
 typedef int (*smb_path_fn)(struct smb2_context *, const char *);
@@ -319,8 +405,9 @@ static int s_path_op(gs_vfs *v, const char *path, smb_path_fn fn)
         return GS_ENET;
     if (share_path(fs, path, full, sizeof(full)))
         return GS_EINVAL;
+    begin(fs);
     rc = fn(fs->ctx, full);
-    return rc < 0 ? map_err(fs, rc) : GS_OK;
+    return rc < 0 ? fail(fs, rc) : GS_OK;
 }
 
 static int s_mkdir(gs_vfs *v, const char *path)
@@ -346,9 +433,10 @@ static int s_df(gs_vfs *v, uint64_t *free_bytes, uint64_t *total_bytes)
 
     if (!fs->ctx)
         return GS_ENET;
+    begin(fs);
     rc = smb2_statvfs(fs->ctx, fs->cfg.path[0] ? fs->cfg.path : "", &sv);
     if (rc < 0)
-        return map_err(fs, rc);
+        return fail(fs, rc);
     *free_bytes = sv.f_bavail * sv.f_bsize;
     *total_bytes = sv.f_blocks * sv.f_bsize;
     return GS_OK;

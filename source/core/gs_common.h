@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define GS_APP_NAME    "NAS Game Shelf for Switch 2"
-#define GS_APP_VERSION "0.1.0"
+#define GS_APP_VERSION "1.0.1"
 
 /* Longest path handled, relative to a backend root, in bytes (UTF-8). */
 #define GS_PATH_MAX 512
@@ -54,6 +54,7 @@ typedef enum gs_err {
     GS_EVERIFY = -14,     /* checksum or size mismatch */
     GS_EBUSY = -15,       /* locked by another device */
     GS_ENOSHARE = -16,    /* SMB share or remote path not found */
+    GS_EINUSE = -17,      /* a file is held open elsewhere (SMB sharing violation) */
 } gs_err;
 
 const char *gs_strerror(int err);

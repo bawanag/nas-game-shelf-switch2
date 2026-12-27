@@ -509,7 +509,7 @@ smb2_opendir_async(struct smb2_context *smb2, const char *path,
         req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
         req.desired_access = SMB2_FILE_LIST_DIRECTORY | SMB2_FILE_READ_ATTRIBUTES;
         req.file_attributes = SMB2_FILE_ATTRIBUTE_DIRECTORY;
-        req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE;
+        req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE | SMB2_FILE_SHARE_DELETE; /* nasgameshelf: do not block renames */
         req.create_disposition = SMB2_FILE_OPEN;
         req.create_options = SMB2_FILE_DIRECTORY_FILE;
         req.name = path;
@@ -1227,7 +1227,7 @@ smb2_open_async_with_oplock_or_lease(struct smb2_context *smb2, const char *path
         req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
         req.desired_access = desired_access;
         req.file_attributes = file_attributes;
-        req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE;
+        req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE | SMB2_FILE_SHARE_DELETE; /* nasgameshelf: do not block renames */
         req.create_disposition = create_disposition;
         req.create_options = create_options;
         req.name = path;
@@ -1791,7 +1791,7 @@ smb2_mkdir_async(struct smb2_context *smb2, const char *path,
         cr_req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
         cr_req.desired_access = SMB2_FILE_READ_ATTRIBUTES;
         cr_req.file_attributes = SMB2_FILE_ATTRIBUTE_DIRECTORY;
-        cr_req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE;
+        cr_req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE | SMB2_FILE_SHARE_DELETE; /* nasgameshelf: do not block renames */
         cr_req.create_disposition = SMB2_FILE_CREATE;
         cr_req.create_options = SMB2_FILE_DIRECTORY_FILE;
         cr_req.name = path;
@@ -2038,7 +2038,7 @@ smb2_getinfo_async(struct smb2_context *smb2, const char *path,
         cr_req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
         cr_req.desired_access = SMB2_FILE_READ_ATTRIBUTES | SMB2_FILE_READ_EA;
         cr_req.file_attributes = 0;
-        cr_req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE;
+        cr_req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE | SMB2_FILE_SHARE_DELETE; /* nasgameshelf: do not block renames */
         cr_req.create_disposition = SMB2_FILE_OPEN;
         cr_req.create_options = 0;
         cr_req.name = path;
@@ -2186,7 +2186,7 @@ smb2_truncate_async(struct smb2_context *smb2, const char *path,
         cr_req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
         cr_req.desired_access = SMB2_GENERIC_WRITE;
         cr_req.file_attributes = 0;
-        cr_req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE;
+        cr_req.share_access = SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE | SMB2_FILE_SHARE_DELETE; /* nasgameshelf: do not block renames */
         cr_req.create_disposition = SMB2_FILE_OPEN;
         cr_req.create_options = 0;
         cr_req.name = path;
@@ -2259,6 +2259,11 @@ rename_cb_3(struct smb2_context *smb2, int status,
 
         if (rename_data->status == SMB2_STATUS_SUCCESS) {
                 rename_data->status = status;
+        }
+        /* nasgameshelf: keep the NT status of a failed rename. */
+        if (rename_data->status != SMB2_STATUS_SUCCESS) {
+                smb2_set_nterror(smb2, rename_data->status, "Rename failed with (0x%08x) %s",
+                                 rename_data->status, nterror_to_str(rename_data->status));
         }
 
         rename_data->cb(smb2, -nterror_to_errno(rename_data->status),

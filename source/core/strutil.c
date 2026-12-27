@@ -28,6 +28,7 @@ const char *gs_strerror(int err)
     case GS_EVERIFY: return "Verification failed";
     case GS_EBUSY: return "Locked by another device";
     case GS_ENOSHARE: return "Share or path not found";
+    case GS_EINUSE: return "File in use on the NAS";
     default: return "Error";
     }
 }
