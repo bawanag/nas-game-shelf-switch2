@@ -12,7 +12,7 @@
 ![Platform](https://img.shields.io/badge/platform-Switch%202%20homebrew-e60012.svg)
 ![Language](https://img.shields.io/badge/language-C11-555.svg)
 ![Protocol](https://img.shields.io/badge/remote-SMB%202%2F3%20%7C%20FTP-orange.svg)
-![Status](https://img.shields.io/badge/status-0.1.0%20preview-yellow.svg)
+![Status](https://img.shields.io/badge/status-1.0.1-green.svg)
 
 [English](README.md) | 简体中文
 
