@@ -72,8 +72,11 @@ static int wait_for_reply(struct smb2_context *smb2,
 		pfd.events = smb2_which_events(smb2);
 
 		if (poll(&pfd, 1, 1000) < 0) {
+                        if (errno == EINTR) {
+                                continue;
+                        }
 			smb2_set_error(smb2, "Poll failed");
-			return -1;
+                        goto lost;
 		}
                 if (smb2->timeout) {
                         smb2_timeout_pdus(smb2);
@@ -81,19 +84,29 @@ static int wait_for_reply(struct smb2_context *smb2,
 		if (!SMB2_VALID_SOCKET(smb2->fd) && ((time(NULL) - t) > (smb2->timeout)))
 		{
 			smb2_set_error(smb2, "Timeout expired and no connection exists\n");
-			return -1;
+                        goto lost;
 		}                
                 if (pfd.revents == 0) {
                         continue;
                 }
+                if (pfd.revents & POLLNVAL) {
+                        smb2_set_error(smb2, "Poll: socket is no longer valid");
+                        goto lost;
+                }
 		if (smb2_service(smb2, pfd.revents) < 0) {
 			smb2_set_error(smb2, "smb2_service failed with : "
                                         "%s\n", smb2_get_error(smb2));
-                        return -1;
+                        goto lost;
 		}
 	}
 
         return 0;
+ lost:
+        /* nasgameshelf: the request is still queued and the connection is
+         * not usable any more; tell the caller by the NT status, not -1
+         * alone (which also means a few server errors). */
+        smb2->nterror = SMB2_STATUS_CONNECTION_DISCONNECTED;
+        return -1;
 }
 
 static void connect_cb(struct smb2_context *smb2, int status,
@@ -171,56 +184,77 @@ int smb2_disconnect_share(struct smb2_context *smb2)
 /*
  * opendir()
  */
+/* nasgameshelf: libsmb2 frees the cb_data of an opendir together with the
+ * directory, also when it fails: the waiter's result lives on its stack and
+ * the heap part only points to it while someone waits. */
+struct opendir_sync {
+        struct sync_cb_data *waiter;
+};
+
 static void opendir_cb(struct smb2_context *smb2, int status,
                        void *command_data, void *private_data)
 {
-        struct sync_cb_data *cb_data = private_data;
+        struct opendir_sync *o = private_data;
 
-        if (cb_data->status == SMB2_STATUS_CANCELLED) {
+        if (o->waiter == NULL) {
+                /* The caller gave up; a late directory is freed with the
+                 * context (smb2_free_all_dirs), o with it. */
                 return;
         }
-
-        cb_data->is_finished = 1;
-        cb_data->ptr = command_data;
+        o->waiter->ptr = command_data;
+        o->waiter->is_finished = 1;
+        o->waiter = NULL;
 }
 
 struct smb2dir *smb2_opendir(struct smb2_context *smb2, const char *path)
 {
-        struct sync_cb_data *cb_data;
-        void *ptr;
+        struct sync_cb_data res;
+        struct opendir_sync *o;
 
-        cb_data = calloc(1, sizeof(struct sync_cb_data));
-        if (cb_data == NULL) {
+        memset(&res, 0, sizeof(res));
+        o = calloc(1, sizeof(*o));
+        if (o == NULL) {
                 smb2_set_error(smb2, "Failed to allocate sync_cb_data");
                 return NULL;
         }
+        o->waiter = &res;
 
-        /* smb2dir takes wnership of cb_data on success */
+        /* smb2dir takes ownership of o */
 	if (smb2_opendir_async(smb2, path,
-                               opendir_cb, cb_data) != 0) {
+                               opendir_cb, o) != 0) {
+		/* Freed with the directory, except when even that could
+		 * not be allocated (a few bytes lost when out of memory). */
 		smb2_set_error(smb2, "smb2_opendir_async failed");
-                free(cb_data);
 		return NULL;
 	}
 
-	if (wait_for_reply(smb2, cb_data) < 0) {
-                cb_data->status = SMB2_STATUS_CANCELLED;
+	if (wait_for_reply(smb2, &res) < 0) {
+                o->waiter = NULL;
                 return NULL;
         }
 
-	ptr = cb_data->ptr;
-        return ptr;
+        return res.ptr;
 }
 
 /*
  * open()
  */
+static void late_close_cb(struct smb2_context *smb2, int status,
+                          void *command_data, void *private_data)
+{
+}
+
 static void open_cb(struct smb2_context *smb2, int status,
                     void *command_data, void *private_data)
 {
         struct sync_cb_data *cb_data = private_data;
 
         if (cb_data->status == SMB2_STATUS_CANCELLED) {
+                /* nasgameshelf: a handle that arrives after the caller gave
+                 * up stays open on the server: close it. */
+                if (command_data != NULL && status == SMB2_STATUS_SUCCESS) {
+                        smb2_close_async(smb2, command_data, late_close_cb, NULL);
+                }
                 free(cb_data);
                 return;
         }
@@ -292,8 +326,10 @@ int smb2_close(struct smb2_context *smb2, struct smb2fh *fh)
 
 	rc = wait_for_reply(smb2, cb_data);
         if (rc < 0) {
+                /* nasgameshelf: close_cb frees cb_data once the queued
+                 * request ends (reply or smb2_destroy_context). */
                 cb_data->status = SMB2_STATUS_CANCELLED;
-                goto out;
+                return rc;
 	}
 
         rc = cb_data->status;

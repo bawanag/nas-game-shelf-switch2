@@ -961,8 +961,17 @@ static int f_rename(gs_vfs *v, const char *from, const char *to)
     if (rc != GS_ENOENT)
         return rc;
     code = command(fs, "RNFR", a);
-    if (code != 350)
-        return code < 0 ? code : GS_ENOENT;
+    if (code != 350) {
+        /* 550 also means "in use" or "denied": only a missing source is
+         * GS_ENOENT, which the callers take for "already gone". */
+        if (code < 0)
+            return code;
+        rc = f_stat(v, from, &st);
+        if (rc != GS_OK)
+            return rc;
+        rc = map_code(code);
+        return rc == GS_OK || rc == GS_ENOENT ? GS_EIO : rc;
+    }
     code = command(fs, "RNTO", b);
     return code / 100 == 2 ? GS_OK : code < 0 ? code : map_code(code) == GS_ENOENT ? GS_EIO : map_code(code);
 }

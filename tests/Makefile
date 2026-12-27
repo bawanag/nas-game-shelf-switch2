@@ -2,7 +2,7 @@
 #
 # Host (Linux) build of the platform-independent code, for tests.
 #   make -C tests          build and run the unit tests
-#   make -C tests smbcheck build the SMB integration checkers (smbcheck, workercheck)
+#   make -C tests smbcheck build the SMB integration checkers (smbcheck, workercheck, renamecheck)
 
 TOP      := ..
 BUILD    := $(TOP)/build/host
@@ -43,6 +43,15 @@ $(BUILD)/test_unit: $(BUILD)/tests/test_unit.o $(BUILD)/tests/fakegame.o $(BUILD
 $(BUILD)/smbcheck: $(BUILD)/tools/smbcheck.o $(CORE_OBJ) $(BUILD)/libsmb2.a
 	$(CC) $(LDFLAGS) $^ -o $@ -lpthread
 
+$(BUILD)/renamecheck: $(BUILD)/tools/renamecheck.o $(CORE_OBJ) $(BUILD)/libsmb2.a
+	$(CC) $(LDFLAGS) $^ -o $@ -lpthread
+
+$(BUILD)/leakcheck: $(BUILD)/tools/leakcheck.o $(CORE_OBJ) $(BUILD)/libsmb2.a
+	$(CC) $(LDFLAGS) $^ -o $@ -lpthread
+
+$(BUILD)/netdrop: $(BUILD)/tools/netdrop.o $(CORE_OBJ) $(BUILD)/libsmb2.a
+	$(CC) $(LDFLAGS) $^ -o $@ -lpthread
+
 $(BUILD)/smbls: $(BUILD)/tools/smbls.o $(CORE_OBJ) $(BUILD)/libsmb2.a
 	$(CC) $(LDFLAGS) $^ -o $@ -lpthread
 
@@ -53,7 +62,7 @@ $(BUILD)/workercheck: $(BUILD)/tools/workercheck.o $(BUILD)/source/app/worker.o 
                      $(CORE_OBJ) $(BUILD)/libsmb2.a
 	$(CC) $(LDFLAGS) $^ -o $@ -lpthread
 
-smbcheck: $(BUILD)/smbcheck $(BUILD)/smbls $(BUILD)/workercheck
+smbcheck: $(BUILD)/smbcheck $(BUILD)/smbls $(BUILD)/workercheck $(BUILD)/renamecheck
 
 clean:
 	rm -rf $(BUILD)

@@ -428,6 +428,80 @@ static void test_flow_sync(void)
     gs_vfs_destroy(s_fs[1]);
 }
 
+/* ---- delete when the NAS refuses the move ---------------------------------- */
+
+/* The remote is a posix folder whose rename fails for the games: like an SMB
+ * server where an old connection still holds the file open. */
+static const gs_vfs_ops *s_posix_ops;
+static gs_vfs_ops s_faulty_ops;
+static int s_rename_err;
+
+static int faulty_rename(gs_vfs *fs, const char *from, const char *to)
+{
+    if (s_rename_err && !strncmp(from, "nx2-flow/games/", 15))
+        return s_rename_err;
+    return s_posix_ops->rename(fs, from, to);
+}
+
+static void test_flow_delete_refused(void)
+{
+    char a[300], b[300];
+    size_t n;
+    int rc;
+
+    snprintf(a, sizeof(a), "%s/flowdel_sd", g_tmp);
+    snprintf(b, sizeof(b), "%s/flowdel_nas", g_tmp);
+    mkdir(a, 0777);
+    mkdir(b, 0777);
+    s_fs[0] = gs_vfs_posix_create(a);
+    s_fs[1] = gs_vfs_posix_create(b);
+    s_fs[1]->is_remote = true;
+    s_fs[0]->io_size = s_fs[1]->io_size = 4096;
+    s_posix_ops = s_fs[1]->ops;
+    s_faulty_ops = *s_posix_ops;
+    s_faulty_ops.rename = faulty_rename;
+    s_fs[1]->ops = &s_faulty_ops;
+
+    gs_game_list_free(&s_list);
+    make_flow_games(s_fs[0]);
+    rescan();
+    set_plan("flow/" T2HEX, GS_PLAN_BOTH);
+    CHECK_INT(run(&n), GS_OK);
+    rescan();
+    CHECK_INT(st("flow/" T2HEX, 1), GS_STATE_COMPLETE);
+
+    /* "Not found" while the file is there (libsmb2 used to report an old NT
+     * status): not taken for "already gone". */
+    s_rename_err = GS_ENOENT;
+    set_plan("flow/" T2HEX, GS_PLAN_DELETE);
+    rc = run(&n);
+    CHECK(rc != GS_OK);
+    CHECK(gs_vfs_exists(s_fs[1], "nx2-flow/games/Bar.nup"));
+
+    /* Sharing violation: the delete fails and says so. */
+    s_rename_err = GS_EINUSE;
+    rescan();
+    set_plan("flow/" T2HEX, GS_PLAN_DELETE);
+    rc = run(&n);
+    CHECK(rc != GS_OK);
+    CHECK(gs_vfs_exists(s_fs[1], "nx2-flow/games/Bar.nup"));
+
+    /* The NAS lets go: the next delete finishes. */
+    s_rename_err = 0;
+    rescan();
+    set_plan("flow/" T2HEX, GS_PLAN_DELETE);
+    CHECK_INT(run(&n), GS_OK);
+    CHECK(!gs_vfs_exists(s_fs[1], "nx2-flow/games/Bar.nup"));
+    CHECK(!gs_vfs_exists(s_fs[0], "nx2-flow/games/Bar.nup"));
+    rescan();
+    CHECK(st("flow/" T2HEX, 1) != GS_STATE_COMPLETE);
+
+    s_fs[1]->ops = s_posix_ops;
+    gs_game_list_free(&s_list);
+    gs_vfs_destroy(s_fs[0]);
+    gs_vfs_destroy(s_fs[1]);
+}
+
 /* ---- FTP client ------------------------------------------------------------- */
 
 static int count_cb(void *user, const gs_dirent *e)
@@ -655,5 +729,6 @@ void test_flow(void)
     test_flow_parsers();
     test_flow_target();
     test_flow_sync();
+    test_flow_delete_refused();
     test_ftp_client();
 }

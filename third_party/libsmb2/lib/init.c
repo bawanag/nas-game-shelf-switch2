@@ -340,6 +340,7 @@ void smb2_destroy_context(struct smb2_context *smb2)
                         pdu->cb(smb2, SMB2_STATUS_CANCELLED, NULL, pdu->cb_data);
                 }
                 smb2_free_pdu(smb2, smb2->pdu);
+                smb2->pdu = NULL;
         }
         while (smb2->waitqueue) {
                 struct smb2_pdu *pdu = smb2->waitqueue;

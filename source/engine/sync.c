@@ -68,8 +68,7 @@ static bool path_is_nro(const char *path)
     return !strncasecmp(path, GS_DIR_NRO "/", strlen(GS_DIR_NRO) + 1);
 }
 
-/* Moves a remote path into this run's trash folder. */
-static int trash_remote(gs_sync_ctx *ctx, const char *path)
+static int trash_move(gs_sync_ctx *ctx, const char *path)
 {
     char to[GS_PATH_MAX];
     int rc, i;
@@ -81,9 +80,37 @@ static int trash_remote(gs_sync_ctx *ctx, const char *path)
             snprintf(to, sizeof(to), "%s/%s/%s.%d", GS_REMOTE_TRASH, ctx->stamp, path, i);
         rc = gs_vfs_move(ctx->fs[GS_SIDE_REMOTE], path, to);
         if (rc != GS_EEXIST)
-            return rc == GS_ENOENT ? GS_OK : rc;
+            return rc;
     }
     return GS_EEXIST;
+}
+
+/* Moves a remote path into this run's trash folder. A path that is already
+ * gone is fine; "not found" alone is not trusted, the path is looked at. */
+static int trash_remote(gs_sync_ctx *ctx, const char *path)
+{
+    gs_vfs *fs = ctx->fs[GS_SIDE_REMOTE];
+    gs_dirent st;
+    int rc = trash_move(ctx, path);
+
+    if (rc == GS_EINUSE || is_net_err(rc)) {
+        /* Our own handles go with the old connection; one left open by a
+         * dropped connection of an earlier run does not (it keeps the file
+         * until the NAS ends that session). */
+        GS_LOGW("trash %s: %s, reconnecting and trying again", path, gs_strerror(rc));
+        if (gs_vfs_reconnect(fs) == GS_OK)
+            rc = trash_move(ctx, path);
+    }
+    if (rc == GS_ENOENT) {
+        int src = gs_vfs_stat(fs, path, &st);
+
+        if (src == GS_ENOENT)
+            return GS_OK;
+        rc = src == GS_OK ? GS_EIO : src;
+    }
+    if (rc)
+        GS_LOGE("trash %s: %s", path, gs_strerror(rc));
+    return rc;
 }
 
 /* Keeps an old local save file in config/nasgameshelf/save_backup. The
@@ -866,7 +893,9 @@ static int finish_delete(gs_sync_ctx *ctx, const gs_game *g, char *msg, size_t m
             continue;
         rc = remove_game_files(ctx, g, &g->side[side], side);
         if (rc && msg)
-            snprintf(msg, msg_size, "removing the %s game files: %s", side ? "NAS" : "console", gs_strerror(rc));
+            snprintf(msg, msg_size, "removing the %s game files: %s%s", side ? "NAS" : "console", gs_strerror(rc),
+                     rc == GS_EINUSE ? " (an old connection still holds it; restart the NAS SMB service or wait)"
+                                     : "");
     }
     for (side = 0; rc == GS_OK && side < GS_SIDES; side++) {
         if (g->side[side].state == GS_STATE_ABSENT && side == GS_SIDE_LOCAL)
